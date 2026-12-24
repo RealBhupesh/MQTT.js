@@ -597,3 +597,147 @@ describe('MQTT 5.0 outgoing PUBLISH limits from CONNACK', () => {
 		})
 	})
 })
+
+// Until a PUBLISH with the topic and the alias is sent, the server does not
+// know the alias, or still has it on another topic (MQTT 5 3.3.2.3.4).
+describe('MQTT 5.0 Topic Alias of a PUBLISH that is not sent', () => {
+	/** Runs `test` with alias 1 on topic `old`, on both sides. */
+	const withAlias =
+		(
+			test: (
+				client: MqttClient,
+				received: () => Promise<[string, string][]>,
+			) => Promise<void>,
+			options: mqtt.IClientOptions = {},
+			properties: IConnackPacket['properties'] = {},
+		) =>
+		async () => {
+			const { server, port, publishes } = await startServer({
+				topicAliasMaximum: 5,
+				...properties,
+			})
+			const client = mqtt.connect({
+				port,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+				...options,
+			})
+			/** Topic and payload of every PUBLISH received after the first. */
+			const received = async () => {
+				// QoS 1: the server has read all that was sent before it
+				await publish(client, 'last', '', { qos: 1 })
+				return publishes
+					.slice(1, -1)
+					.map((p): [string, string] => [
+						p.topic,
+						p.payload.toString(),
+					])
+			}
+			try {
+				await connected(client)
+				await publish(client, 'old', 'm1', {
+					qos: 1,
+					properties: { topicAlias: 1 },
+				})
+				await test(client, received)
+			} finally {
+				await stop(client, server)
+			}
+		}
+
+	/** The outgoing store refuses the next packet. */
+	const refuseNextPut = (client: MqttClient) => {
+		sinon
+			.stub(client.outgoingStore, 'put')
+			.callThrough()
+			.onFirstCall()
+			.callsFake((packet, cb) => {
+				cb(new Error('store is full'))
+				return client.outgoingStore
+			})
+	}
+
+	const alias = { topicAlias: 1 }
+
+	for (const qos of [0, 1] as const) {
+		it(
+			`sends the topic of a QoS ${qos} alias-only publish after the store refused the one that sets the alias`,
+			testOptions,
+			withAlias(async (client, received) => {
+				refuseNextPut(client)
+				client.publish('new', 'm2', { qos: 1, properties: alias })
+				client.publish('', 'm3', { qos, properties: alias })
+				client.publish('', 'm4', { qos, properties: alias })
+
+				assert.deepEqual(await received(), [
+					['new', 'm3'],
+					// the server has the alias now
+					['', 'm4'],
+				])
+			}),
+		)
+	}
+
+	it(
+		'sends the topic of an alias-only publish that overtakes the one that sets the alias',
+		testOptions,
+		withAlias(async (client, received) => {
+			const { outgoingStore } = client
+			let store: () => void
+			const put = outgoingStore.put.bind(outgoingStore)
+			const stub = sinon
+				.stub(outgoingStore, 'put')
+				.callsFake((packet, cb) => {
+					store = () => put(packet, cb)
+					return outgoingStore
+				})
+			client.publish('new', 'm2', { qos: 1, properties: alias })
+			client.publish('', 'm3', { qos: 0, properties: alias })
+			stub.restore()
+			store()
+
+			assert.deepEqual(await received(), [
+				['new', 'm3'],
+				['new', 'm2'],
+			])
+		}),
+	)
+
+	it(
+		'sends the topic with an automatic alias after the store refused the first publish',
+		testOptions,
+		withAlias(
+			async (client, received) => {
+				refuseNextPut(client)
+				client.publish('new', 'm2', { qos: 1 })
+				client.publish('new', 'm3', { qos: 1 })
+
+				assert.deepEqual(await received(), [['new', 'm3']])
+			},
+			{ autoAssignTopicAlias: true },
+		),
+	)
+
+	it(
+		'refuses an alias-only publish that its topic makes larger than the server Maximum Packet Size',
+		testOptions,
+		withAlias(
+			async (client, received) => {
+				const topic = 'x'.repeat(100)
+				refuseNextPut(client)
+				client.publish(topic, '', { qos: 1, properties: alias })
+				const err = await publish(client, '', 'y'.repeat(50), {
+					qos: 1,
+					properties: alias,
+				})
+
+				assert.match(err?.message, /exceeds the server Maximum Packet/)
+				// it was not sent either, so the server still lacks the alias
+				client.publish('', 'm4', { qos: 1, properties: alias })
+				assert.deepEqual(await received(), [[topic, 'm4']])
+			},
+			{},
+			{ maximumPacketSize: 128 },
+		),
+	)
+})

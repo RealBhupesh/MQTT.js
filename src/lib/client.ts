@@ -2707,7 +2707,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err2)
 			}
 			cbStorePut()
-			this._writePacket(packet, cb)
+			this._writePacket(packet, cb, (storePacket as IPublishPacket).topic)
 		})
 	}
 
@@ -2979,8 +2979,57 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.log('noop ::', err)
 	}
 
-	/** Writes the packet to stream and emits events */
-	private _writePacket(packet: Packet, cb?: DoneCallback) {
+	/**
+	 * Gives an alias-only PUBLISH its topic name when the server does not have
+	 * that topic on the alias: the PUBLISH that sets it was not sent, or not
+	 * yet (MQTT 5 3.3.2.3.4).
+	 * @returns the packet to send, or the error that refuses it
+	 */
+	private _addUnsentAliasTopic(
+		packet: IPublishPacket,
+		aliasTopic?: string,
+	): IPublishPacket | Error {
+		const alias = packet.properties?.topicAlias
+		if (!alias || !this.topicAliasSend) {
+			return packet
+		}
+		const topic =
+			packet.topic.toString() ||
+			aliasTopic ||
+			this.topicAliasSend.getTopicByAlias(alias)
+		if (!topic || this.topicAliasSend.getSentTopic(alias) === topic) {
+			return packet
+		}
+		if (packet.topic.length === 0) {
+			packet = { ...packet, topic }
+			// the topic can put it over the server Maximum Packet Size
+			const err = this._checkOutgoingPublish(packet)
+			if (err) {
+				return err
+			}
+		}
+		this.topicAliasSend.setSentTopic(topic, alias)
+		return packet
+	}
+
+	/**
+	 * Writes the packet to stream and emits events
+	 * @param {String} aliasTopic - the topic an alias-only PUBLISH stands for,
+	 * if its alias can be on another topic by now
+	 */
+	private _writePacket(
+		packet: Packet,
+		cb?: DoneCallback,
+		aliasTopic?: string,
+	) {
+		if (packet.cmd === 'publish') {
+			const complete = this._addUnsentAliasTopic(packet, aliasTopic)
+			if (complete instanceof Error) {
+				this._failPublish(packet, complete, cb)
+				return
+			}
+			packet = complete
+		}
 		this.log('_writePacket :: packet: %O', packet)
 		this.log('_writePacket :: emitting `packetsend`')
 
