@@ -14,6 +14,9 @@ export default class TopicAliasSend {
 
 	private topicToAlias: Record<string, number>
 
+	/** The topic each alias has on the server, set by the PUBLISH packets sent */
+	private aliasToSentTopic: Map<number, string>
+
 	private max: number
 
 	private numberAllocator: NumberAllocator
@@ -25,6 +28,7 @@ export default class TopicAliasSend {
 			this.aliasToTopic = new LRUCache<number, string>({ max })
 			// null prototype: topics like `constructor` must not resolve to an alias
 			this.topicToAlias = Object.create(null)
+			this.aliasToSentTopic = new Map()
 			this.numberAllocator = new NumberAllocator(1, max)
 			this.max = max
 			this.length = 0
@@ -75,10 +79,29 @@ export default class TopicAliasSend {
 	}
 
 	/**
+	 * Get the topic the server has on an alias
+	 * @param {Number} [alias] - topic alias
+	 * @returns {String} - topic last sent with this alias, otherwise undefined
+	 */
+	getSentTopic(alias: number): string | undefined {
+		return this.aliasToSentTopic.get(alias)
+	}
+
+	/**
+	 * Record that a PUBLISH with this topic and alias is being sent
+	 * @param {String} [topic] - topic
+	 * @param {Number} [alias] - topic alias
+	 */
+	setSentTopic(topic: string, alias: number) {
+		this.aliasToSentTopic.set(alias, topic)
+	}
+
+	/**
 	 * Clear all entries
 	 */
 	clear() {
 		this.aliasToTopic.clear()
+		this.aliasToSentTopic.clear()
 		this.topicToAlias = Object.create(null)
 		this.numberAllocator.clear()
 		this.length = 0
