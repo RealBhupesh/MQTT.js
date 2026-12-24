@@ -637,6 +637,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			 */
 			cmd: PendingCommand
 			cb: (err: Error, packet?: Packet) => void
+			/**
+			 * Set when the PUBLISH was sent but this store refused to mark its
+			 * stored copy as sent (see `_sendNeverSentPacket`).
+			 */
+			sentUnmarkedIn?: IStore
 		}
 	>
 
@@ -3397,7 +3402,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 				// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
 				// it is not session state; a stored PUBREL was always sent.
-				const neverSent = packet2.cmd === 'publish' && !packet2.dup
+				const unmarked = packet2.cmd === 'publish' && !packet2.dup
+				const sentUnmarkedIn =
+					this.outgoing[packet2.messageId]?.sentUnmarkedIn
+				// unless the store refused the DUP 1 mark when it was sent
+				const sentUnmarked =
+					unmarked && sentUnmarkedIn === this.outgoingStore
+				const neverSent = unmarked && !sentUnmarked
 
 				if (discardOutgoingSession && !neverSent) {
 					this._discardOutgoingSessionPacket(packet2, storeDeliver)
@@ -3422,6 +3433,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 							storeDeliver()
 						},
+						sentUnmarkedIn,
 					}
 					this._packetIdsDuringStoreProcessing[packet2.messageId] =
 						true
@@ -3430,7 +3442,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 							this._sendNeverSentPacket(packet2 as IPublishPacket)
 						} else {
 							this._sendPacket(
-								packet2,
+								// [MQTT-3.3.1-1]: a resent PUBLISH has DUP 1
+								sentUnmarked
+									? { ...packet2, dup: true }
+									: packet2,
 								undefined,
 								undefined,
 								true,
@@ -3503,8 +3518,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _sendNeverSentPacket(packet: IPublishPacket) {
 		// put first: `_sendPacket` may apply a Topic Alias to `packet`
-		this.outgoingStore.put({ ...packet, dup: true }, (err) => {
+		const store = this.outgoingStore
+		store.put({ ...packet, dup: true }, (err) => {
 			if (err) {
+				// remember it here, or the next replay sends it with DUP 0
+				const pending = this.outgoing[packet.messageId]
+				if (pending && this.connected) {
+					pending.sentUnmarkedIn = store
+				}
 				this.log(
 					'_sendNeverSentPacket :: put error for messageId %d, sending anyway: %o',
 					packet.messageId,

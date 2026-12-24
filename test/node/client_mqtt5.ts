@@ -4834,6 +4834,102 @@ describe('MQTT 5.0', () => {
 			},
 		)
 
+		// The store refuses to mark the offline publish as sent (DUP 1), so its
+		// stored copy keeps DUP 0.
+		const markRefused = (
+			sessionPresent: boolean,
+			check: (err: Error | undefined, third: IPublishPacket[]) => void,
+		) =>
+			function _test(t, done) {
+				const thirdConnectionPublishes: IPublishPacket[] = []
+				let connections = 0
+				let finished = false
+
+				const client = lostSessionClient('session-mark-refused')
+				const { outgoingStore } = client
+				const put = outgoingStore.put.bind(outgoingStore)
+				outgoingStore.put = (packet, cb) => {
+					if (packet.cmd === 'publish' && packet.dup) {
+						cb(new Error('store is full'))
+						return outgoingStore
+					}
+					return put(packet, cb)
+				}
+
+				const finish = (err?: Error) => {
+					if (finished) return
+					finished = true
+					client.end(true, (err1) => {
+						server2.close((err2) => {
+							done(err || err1 || err2)
+						})
+					})
+				}
+
+				const server2 = new MqttServer((serverClient) => {
+					connections++
+					const connection = connections
+					serverClient.on('connect', () => {
+						serverClient.connack({
+							reasonCode: 0,
+							sessionPresent: connection === 3 && sessionPresent,
+						})
+					})
+					serverClient.on('publish', (packet) => {
+						if (connection < 3) {
+							// Drop the connection before the PUBACK.
+							assert.isFalse(packet.dup)
+							serverClient.destroy()
+							return
+						}
+						thirdConnectionPublishes.push(packet)
+						serverClient.puback({ messageId: packet.messageId })
+					})
+				}).listen(ports.PORTAND103)
+
+				t.after(() => {
+					if (!finished) {
+						client.end(true)
+						server2.close()
+					}
+				})
+
+				client.on('error', () => {})
+				client.once('connect', () => client.stream.destroy())
+				client.once('offline', () => {
+					client.publish('offline', 'b', { qos: 1 }, (err) => {
+						try {
+							assert.strictEqual(connections, 3)
+							check(err, thirdConnectionPublishes)
+						} catch (assertErr) {
+							return finish(assertErr as Error)
+						}
+						finish()
+					})
+				})
+			}
+
+		it(
+			'should resend with DUP 1 a sent publish the store refused to mark as sent',
+			{ timeout: 15000 },
+			markRefused(true, (err, third) => {
+				assert.ifError(err)
+				assert.deepEqual(
+					third.map((p) => [p.topic, p.dup]),
+					[['offline', true]],
+				)
+			}),
+		)
+
+		it(
+			'should not resend in a new session a sent publish the store refused to mark as sent',
+			{ timeout: 15000 },
+			markRefused(false, (err, third) => {
+				assert.match(err?.message, /Session lost/)
+				assert.lengthOf(third, 0)
+			}),
+		)
+
 		it(
 			'should drop thousands of stored sent publishes without overflowing the stack',
 			{ timeout: 15000 },
