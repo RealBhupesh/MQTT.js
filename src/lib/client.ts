@@ -637,6 +637,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			 */
 			cmd: PendingCommand
 			cb: (err: Error, packet?: Packet) => void
+			/** True while the outgoing store is storing the packet. */
+			storing?: boolean
+			/** Set by `removeOutgoingMessage` while `storing`. */
+			removeOnceStored?: () => void
 		}
 	>
 
@@ -2382,11 +2386,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @example client.removeOutgoingMessage(client.getLastAllocated());
 	 */
 	public removeOutgoingMessage(messageId: number): MqttClient {
-		if (this.outgoing[messageId]) {
-			const { cb } = this.outgoing[messageId]
-			this._removeOutgoingAndStoreMessage(messageId, () => {
-				cb(new Error('Message removed'))
-			})
+		const entry = this.outgoing[messageId]
+		if (entry) {
+			const remove = () => {
+				this._removeOutgoingAndStoreMessage(messageId, () => {
+					entry.cb(new Error('Message removed'))
+				})
+			}
+			if (entry.storing) {
+				// the delete could run before the put, which would keep the message
+				entry.removeOnceStored = remove
+			} else {
+				remove()
+			}
 		}
 		return this
 	}
@@ -2677,6 +2689,38 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/**
+	 * Puts a packet in the outgoing store. `cb` is not called when
+	 * `removeOutgoingMessage` was called for it in the meantime.
+	 */
+	private _putOutgoing(
+		packet: Packet,
+		cbStorePut: DoneCallback,
+		cb: DoneCallback,
+	) {
+		const { messageId } = packet
+		const entry = this.outgoing[messageId]
+		if (entry) {
+			entry.storing = true
+		}
+		this.outgoingStore.put(packet, (err) => {
+			if (!err) {
+				cbStorePut()
+			}
+			if (entry) {
+				entry.storing = false
+				if (entry.removeOnceStored) {
+					// end() may have settled the publish already
+					if (this.outgoing[messageId] === entry) {
+						entry.removeOnceStored()
+					}
+					return
+				}
+			}
+			cb(err)
+		})
+	}
+
 	private _storeAndSend(
 		packet: Packet,
 		cb: DoneCallback,
@@ -2702,11 +2746,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err)
 			}
 		}
-		this.outgoingStore.put(storePacket, (err2) => {
+		this._putOutgoing(storePacket, cbStorePut, (err2) => {
 			if (err2) {
 				return cb && cb(err2)
 			}
-			cbStorePut()
 			this._writePacket(packet, cb)
 		})
 	}
@@ -3133,14 +3176,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			cb = this.outgoing[storePacket.messageId]
 				? this.outgoing[storePacket.messageId].cb
 				: null
-			this.outgoingStore.put(storePacket, (err) => {
+			this._putOutgoing(storePacket, cbStorePut, (err) => {
 				if (err) {
 					// not stored: end() must not settle this publish again
 					delete this.outgoing[storePacket.messageId]
 					this.messageIdProvider.deallocate(storePacket.messageId)
 					return cb && cb(err)
 				}
-				cbStorePut()
 			})
 		} else if (cb) {
 			cb(new Error('No connection to broker'))
@@ -3503,7 +3545,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _sendNeverSentPacket(packet: IPublishPacket) {
 		// put first: `_sendPacket` may apply a Topic Alias to `packet`
-		this.outgoingStore.put({ ...packet, dup: true }, (err) => {
+		this._putOutgoing({ ...packet, dup: true }, this.noop, (err) => {
 			if (err) {
 				this.log(
 					'_sendNeverSentPacket :: put error for messageId %d, sending anyway: %o',
