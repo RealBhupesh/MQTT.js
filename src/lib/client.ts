@@ -670,6 +670,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	/** keep a reference of packets that have been successfully processed from outgoing store  */
 	private _packetIdsDuringStoreProcessing: Record<number, boolean>
 
+	/**
+	 * Message ids that are done with but not deleted from the store yet, with
+	 * the store that is deleting them. They are not free [MQTT-2.2.1-3].
+	 */
+	private _pendingStoreDeletes: Map<number, IStore>
+
 	private _storeProcessingQueue: {
 		invoke: () => any
 		cbStorePut?: DoneCallback
@@ -892,6 +898,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._storeProcessing = false
 		// Packet Ids are put into the store during store processing
 		this._packetIdsDuringStoreProcessing = {}
+		// Packet Ids the outgoing store is deleting
+		this._pendingStoreDeletes = new Map()
 		// Store processing queue
 		this._storeProcessingQueue = []
 
@@ -1025,8 +1033,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/**
 	 * _nextId
-	 * Skips ids that are still in flight [MQTT-2.2.1-3]: a provider such as
-	 * the default one does not track which ids are in use.
+	 * Skips ids that are still in flight or in the store [MQTT-2.2.1-3]: a
+	 * provider such as the default one does not track which ids are in use.
 	 * @return unsigned int, or null when every id is in flight
 	 */
 	private _nextId(): number | null {
@@ -1034,7 +1042,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		let id: number | null = null
 		for (let attempt = 0; attempt < 65535; attempt++) {
 			const candidate = this.messageIdProvider.allocate()
-			if (candidate === null || !this.outgoing[candidate]) {
+			if (
+				candidate === null ||
+				(!this.outgoing[candidate] &&
+					!this._isStoreDeletePending(candidate))
+			) {
 				id = candidate
 				break
 			}
@@ -1046,6 +1058,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.messageIdProvider.deallocate(skippedId)
 		}
 		return id
+	}
+
+	/** True while the current outgoing store is deleting this message id. */
+	private _isStoreDeletePending(messageId: number) {
+		return this._pendingStoreDeletes.get(messageId) === this.outgoingStore
 	}
 
 	/**
@@ -3364,6 +3381,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			// true from stream creation to clearStoreProcessing: new packets queue behind the replay
 			this._storeProcessing = true
 
+			// the stream can still hold these, but they are done with
+			for (const messageId of this._pendingStoreDeletes.keys()) {
+				if (this._isStoreDeletePending(messageId)) {
+					this._packetIdsDuringStoreProcessing[messageId] = true
+				}
+			}
+
 			this.once('close', remove)
 			outStore.on('error', (err) => {
 				clearStoreProcessing()
@@ -3563,11 +3587,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		messageId: number,
 		cb: PacketCallback,
 	) {
+		const store = this.outgoingStore
+		let deleted = false
 		delete this.outgoing[messageId]
-		this.outgoingStore.del({ messageId }, (err, packet) => {
+		store.del({ messageId }, (err, packet) => {
+			deleted = true
+			// a new store can be deleting the same id by now
+			if (this._pendingStoreDeletes.get(messageId) === store) {
+				this._pendingStoreDeletes.delete(messageId)
+			}
 			cb(err, packet)
 			this.messageIdProvider.deallocate(messageId)
 			this._invokeStoreProcessingQueue()
 		})
+		// a synchronous store, such as the default one, has nothing to track
+		if (!deleted) {
+			this._pendingStoreDeletes.set(messageId, store)
+		}
 	}
 }
